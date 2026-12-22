@@ -100,11 +100,11 @@ async function getConfirmedTxCount(address: string): Promise<number | null> {
 const PAGE_TRIES = 3;
 
 /** GET with retries: a long history is many calls, and one failure would restart it. */
-async function fetchPage(url: string): Promise<Response> {
+async function fetchPage(url: string, init?: RequestInit): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     let failure: Error;
     try {
-      const res = await fetchWithTimeout(url);
+      const res = await fetchWithTimeout(url, init);
       if (res.ok) return res;
       failure = new Error(`Failed to fetch txs: ${res.status} ${res.statusText}`);
       if (res.status !== 429 && res.status < 500) attempt = PAGE_TRIES;
@@ -175,7 +175,8 @@ async function walkAddressTxs(address: string): Promise<EsploraTx[]> {
     page = await (await fetchPage(next)).json();
     for (let check = 0; wasFull && page.length === 0 && check < END_CHECKS; check++) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      page = await (await fetchPage(next)).json();
+      // Esplora lets browsers cache a page for 10 s, which would repeat the same answer.
+      page = await (await fetchPage(next, { cache: "no-store" })).json();
     }
     txs.push(...page);
   }
