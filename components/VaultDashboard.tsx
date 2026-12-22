@@ -30,6 +30,10 @@ function hexToBytes(hex: string) {
   );
 }
 
+// How long an output swept here stays hidden. Long enough for every server to see the
+// sweep; after that the API decides, in case the sweep was dropped.
+const SWEPT_HIDE_MS = 60 * 60 * 1000;
+
 type Props = {
   wallet: WalletInfo;
   vault: VaultInfo;
@@ -63,12 +67,15 @@ export default function VaultDashboard({
   const refreshingRef = useRef(false);
   // Outputs already swept here. A refresh can still list them, and building from
   // them again would repeat the same transaction.
-  const sweptRef = useRef(new Set<string>());
+  const sweptRef = useRef(new Map<string, number>());
 
   const timelockBlocks = vault.timelockBlocks;
 
   const withoutSwept = (list: Utxo[]) =>
-    list.filter((u) => !sweptRef.current.has(`${u.txid}:${u.vout}`));
+    list.filter((u) => {
+      const sweptAt = sweptRef.current.get(`${u.txid}:${u.vout}`);
+      return sweptAt === undefined || Date.now() - sweptAt > SWEPT_HIDE_MS;
+    });
 
   const refresh = useCallback(async () => {
     // A long history can take longer than the 30s poll; do not stack walks.
@@ -243,7 +250,7 @@ export default function VaultDashboard({
 
       const result = await finalizeAndBroadcastExitPsbt(signedPsbtHex, buildResult);
 
-      result.spent.forEach((outpoint) => sweptRef.current.add(outpoint));
+      result.spent.forEach((outpoint) => sweptRef.current.set(outpoint, Date.now()));
       setUtxos(withoutSwept);
       setExitResult(result);
     } catch (err: any) {
@@ -539,7 +546,7 @@ export default function VaultDashboard({
                   </p>
                   {exitResult.remaining > 0 && (
                     <p className="mt-2 text-green-400 text-sm">
-                      {exitResult.remaining} more UTXOs are ready. Run the recovery again to sweep them.
+                      {exitResult.remaining} more UTXOs did not fit in this transaction. Run the recovery again to sweep those worth the fee.
                     </p>
                   )}
                   {exitResult.uneconomic > 0 && (

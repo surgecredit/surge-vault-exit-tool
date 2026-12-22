@@ -78,7 +78,7 @@ export async function getUtxos(address: string): Promise<Utxo[]> {
     // Esplora answers a page it cannot place (a server one block behind, a reorg)
     // with an empty list, the same as the end. The oldest deposits would go missing.
     const walked = new Set(txs.filter((tx) => tx.status.confirmed).map((tx) => tx.txid)).size;
-    if (walked < expected) {
+    if (expected !== null && walked < expected) {
       throw new Error(`Vault history is incomplete (${walked} of ${expected} transactions). Refresh to try again.`);
     }
     return utxosFromTxs(address, txs);
@@ -86,8 +86,12 @@ export async function getUtxos(address: string): Promise<Utxo[]> {
   throw new Error(`Failed to fetch UTXOs: ${reason || res.statusText}`);
 }
 
-async function getConfirmedTxCount(address: string): Promise<number> {
-  const res = await fetchPage(`${BTC_ESPLORA_API}/address/${address}`);
+/** Null when Esplora refuses the address here too; the walk's own end check still applies. */
+async function getConfirmedTxCount(address: string): Promise<number | null> {
+  const url = `${BTC_ESPLORA_API}/address/${address}`;
+  const probe = await fetchWithTimeout(url);
+  if (probe.status === 400) return null;
+  const res = probe.ok ? probe : await fetchPage(url);
   const count = (await res.json())?.chain_stats?.tx_count;
   if (!Number.isInteger(count)) throw new Error("Failed to fetch the vault transaction count");
   return count;
@@ -151,6 +155,11 @@ export function getAllAddressTxs(address: string): Promise<EsploraTx[]> {
   return walk;
 }
 
+// Esplora's page size. An empty page after a full one is either the end or a server
+// that does not know the last transaction yet, so ask again before believing it.
+const CHAIN_PAGE_SIZE = 25;
+const END_CHECKS = 2;
+
 const historyWalks = new Map<string, Promise<EsploraTx[]>>();
 
 async function walkAddressTxs(address: string): Promise<EsploraTx[]> {
@@ -161,10 +170,13 @@ async function walkAddressTxs(address: string): Promise<EsploraTx[]> {
     const lastSeen = page[page.length - 1].txid;
     if (seen.has(lastSeen)) break;
     seen.add(lastSeen);
-    const res = await fetchPage(
-      `${BTC_ESPLORA_API}/address/${address}/txs/chain/${lastSeen}`,
-    );
-    page = await res.json();
+    const wasFull = page.length >= CHAIN_PAGE_SIZE;
+    const next = `${BTC_ESPLORA_API}/address/${address}/txs/chain/${lastSeen}`;
+    page = await (await fetchPage(next)).json();
+    for (let check = 0; wasFull && page.length === 0 && check < END_CHECKS; check++) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      page = await (await fetchPage(next)).json();
+    }
     txs.push(...page);
   }
   return txs;
