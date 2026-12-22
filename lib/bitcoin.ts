@@ -30,12 +30,7 @@ export type Utxo = {
   txid: string;
   vout: number;
   value: number;
-  status: {
-    confirmed: boolean;
-    block_height: number;
-    block_hash: string;
-    block_time: number;
-  };
+  status: EsploraTxStatus;
 };
 
 export type EsploraTxStatus = {
@@ -72,8 +67,31 @@ export type EsploraTx = {
  */
 export async function getUtxos(address: string): Promise<Utxo[]> {
   const res = await fetchWithTimeout(`${BTC_ESPLORA_API}/address/${address}/utxo`);
-  if (!res.ok) throw new Error(`Failed to fetch UTXOs: ${res.statusText}`);
-  return res.json();
+  if (res.ok) return res.json();
+  // Esplora refuses an address with too many unspent outputs (500 by default),
+  // which anyone can cause by sending dust. The paged history has no such limit.
+  const reason = await res.text();
+  if (res.status === 400 && /too many/i.test(reason)) {
+    return utxosFromTxs(address, await getAllAddressTxs(address));
+  }
+  throw new Error(`Failed to fetch UTXOs: ${reason || res.statusText}`);
+}
+
+/** Outputs paid to the address that no transaction in its full history spends. */
+export function utxosFromTxs(address: string, txs: EsploraTx[]): Utxo[] {
+  const spent = new Set<string>();
+  for (const tx of txs) {
+    for (const vin of tx.vin) spent.add(`${vin.txid}:${vin.vout}`);
+  }
+  const utxos = new Map<string, Utxo>();
+  for (const tx of txs) {
+    tx.vout.forEach((out, vout) => {
+      const key = `${tx.txid}:${vout}`;
+      if (out.scriptpubkey_address !== address || spent.has(key)) return;
+      utxos.set(key, { txid: tx.txid, vout, value: out.value, status: tx.status });
+    });
+  }
+  return Array.from(utxos.values());
 }
 
 /**
@@ -90,7 +108,18 @@ export async function getAddressTxs(address: string): Promise<EsploraTx[]> {
  * newest confirmed transactions one page at a time, so follow /txs/chain
  * until it comes back empty.
  */
-export async function getAllAddressTxs(address: string): Promise<EsploraTx[]> {
+export function getAllAddressTxs(address: string): Promise<EsploraTx[]> {
+  // The history list and the UTXO fallback ask at the same time: walk it once.
+  const running = historyWalks.get(address);
+  if (running) return running;
+  const walk = walkAddressTxs(address).finally(() => historyWalks.delete(address));
+  historyWalks.set(address, walk);
+  return walk;
+}
+
+const historyWalks = new Map<string, Promise<EsploraTx[]>>();
+
+async function walkAddressTxs(address: string): Promise<EsploraTx[]> {
   const txs = await getAddressTxs(address);
   let page = txs.filter((tx) => tx.status.confirmed);
   const seen = new Set<string>();
@@ -169,6 +198,33 @@ export async function getFeeRates(): Promise<{
     );
   }
   return rates;
+}
+
+// Largest sweep handed to a wallet. Well inside the 400k weight relay limit.
+export const MAX_SWEEP_INPUTS = 200;
+
+// Refuse to build a sweep that spends more than this share of the vault on fees.
+export const MAX_FEE_SHARE = 0.2;
+
+/**
+ * Pick what one sweep spends: largest first, leaving out every output whose own
+ * fee is over MAX_FEE_SHARE of its value. Holding each output to the same share as
+ * the whole sweep means dust sent to the vault can never push the sweep over it.
+ */
+export function selectSweepUtxos(
+  utxos: Utxo[],
+  feeRate: number,
+): { selected: Utxo[]; uneconomic: number; remaining: number } {
+  const inputVsize = estimateExitTxVsize(2, false) - estimateExitTxVsize(1, false);
+  const worth = utxos
+    .filter((u) => u.value * MAX_FEE_SHARE >= inputVsize * feeRate)
+    .sort((a, b) => b.value - a.value);
+  const selected = worth.slice(0, MAX_SWEEP_INPUTS);
+  return {
+    selected,
+    uneconomic: utxos.length - worth.length,
+    remaining: worth.length - selected.length,
+  };
 }
 
 /**

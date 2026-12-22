@@ -60,10 +60,14 @@ export default function VaultDashboard({
     null,
   );
   const initialLoadReportedRef = useRef(false);
+  const refreshingRef = useRef(false);
 
   const timelockBlocks = vault.timelockBlocks;
 
   const refresh = useCallback(async () => {
+    // A long history can take longer than the 30s poll; do not stack walks.
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -88,6 +92,7 @@ export default function VaultDashboard({
         initialLoadReportedRef.current = true;
         onInitialLoadComplete?.();
       }
+      refreshingRef.current = false;
       setLoading(false);
     }
   }, [onInitialLoadComplete, vault]);
@@ -117,6 +122,7 @@ export default function VaultDashboard({
   const eligibleUtxosForExit = utxos.filter(
     (u) =>
       u.status.confirmed &&
+      u.status.block_height !== undefined &&
       tipHeight - u.status.block_height >= timelockBlocks,
   );
   const eligibleBalance = eligibleUtxosForExit.reduce(
@@ -158,7 +164,7 @@ export default function VaultDashboard({
           psbt: bitcoin.Psbt.fromHex(buildResult.psbtHex).toBase64(),
           signInputs: {
             [xverseSigningAddress]: Array.from(
-              { length: eligibleUtxosForExit.length },
+              { length: buildResult.inputs.length },
               (_, index) => index,
             ),
           },
@@ -198,7 +204,7 @@ export default function VaultDashboard({
           hexToBytes(buildResult.psbtHex),
           {
           inputsToSign: Array.from(
-            { length: eligibleUtxosForExit.length },
+            { length: buildResult.inputs.length },
             (_, index) => ({
               address: signingAddress,
               signingIndexes: [index],
@@ -218,7 +224,7 @@ export default function VaultDashboard({
 
         signedPsbtHex = await unisat.signPsbt(buildResult.psbtHex, {
           toSignInputs: Array.from(
-            { length: eligibleUtxosForExit.length },
+            { length: buildResult.inputs.length },
             (_, index) => ({
               index,
               publicKey: wallet.publicKey.toString("hex"),
@@ -523,6 +529,16 @@ export default function VaultDashboard({
                     The Taproot Vault exit transaction has been signed with only your key and
                     broadcast to the network. Non-custodial, on-chain, verifiable.
                   </p>
+                  {exitResult.remaining > 0 && (
+                    <p className="mt-2 text-green-400 text-sm">
+                      {exitResult.remaining} more UTXOs are ready. Run the recovery again to sweep them.
+                    </p>
+                  )}
+                  {exitResult.uneconomic > 0 && (
+                    <p className="mt-2 text-green-400 text-sm">
+                      {exitResult.uneconomic} UTXOs were left out: too small to spend at the current fee rate.
+                    </p>
+                  )}
                 </div>
 
                   <div className="bg-gray-800 rounded-lg p-3 sm:p-4 space-y-3">
