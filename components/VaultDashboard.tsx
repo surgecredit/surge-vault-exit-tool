@@ -61,8 +61,14 @@ export default function VaultDashboard({
   );
   const initialLoadReportedRef = useRef(false);
   const refreshingRef = useRef(false);
+  // Outputs already swept here. A refresh can still list them, and building from
+  // them again would repeat the same transaction.
+  const sweptRef = useRef(new Set<string>());
 
   const timelockBlocks = vault.timelockBlocks;
+
+  const withoutSwept = (list: Utxo[]) =>
+    list.filter((u) => !sweptRef.current.has(`${u.txid}:${u.vout}`));
 
   const refresh = useCallback(async () => {
     // A long history can take longer than the 30s poll; do not stack walks.
@@ -80,7 +86,7 @@ export default function VaultDashboard({
           getTipHeight(),
         ]);
       if (historyResult.status === "fulfilled") setHistory(historyResult.value);
-      if (utxosResult.status === "fulfilled") setUtxos(utxosResult.value);
+      if (utxosResult.status === "fulfilled") setUtxos(withoutSwept(utxosResult.value));
       if (heightResult.status === "fulfilled") setTipHeight(heightResult.value);
       for (const r of [utxosResult, heightResult, historyResult]) {
         if (r.status === "rejected") throw r.reason;
@@ -237,6 +243,8 @@ export default function VaultDashboard({
 
       const result = await finalizeAndBroadcastExitPsbt(signedPsbtHex, buildResult);
 
+      result.spent.forEach((outpoint) => sweptRef.current.add(outpoint));
+      setUtxos(withoutSwept);
       setExitResult(result);
     } catch (err: any) {
       setExitError(err.message || "Transaction failed");
@@ -536,7 +544,7 @@ export default function VaultDashboard({
                   )}
                   {exitResult.uneconomic > 0 && (
                     <p className="mt-2 text-green-400 text-sm">
-                      {exitResult.uneconomic} UTXOs were left out: too small to spend at the current fee rate.
+                      {exitResult.uneconomic} UTXOs were left out: too costly to spend at the current fee rate.
                     </p>
                   )}
                 </div>

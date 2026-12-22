@@ -68,13 +68,48 @@ export type EsploraTx = {
 export async function getUtxos(address: string): Promise<Utxo[]> {
   const res = await fetchWithTimeout(`${BTC_ESPLORA_API}/address/${address}/utxo`);
   if (res.ok) return res.json();
-  // Esplora refuses an address with too many unspent outputs (500 by default),
-  // which anyone can cause by sending dust. The paged history has no such limit.
+  // Esplora refuses an address with too many unspent outputs (500 by default) or
+  // too much history to scan, which anyone can cause by sending dust. The paged
+  // history has no such limit.
   const reason = await res.text();
-  if (res.status === 400 && /too many/i.test(reason)) {
-    return utxosFromTxs(address, await getAllAddressTxs(address));
+  if (res.status === 400 && /too (many|large)/i.test(reason)) {
+    const expected = await getConfirmedTxCount(address);
+    const txs = await getAllAddressTxs(address);
+    // Esplora answers a page it cannot place (a server one block behind, a reorg)
+    // with an empty list, the same as the end. The oldest deposits would go missing.
+    const walked = new Set(txs.filter((tx) => tx.status.confirmed).map((tx) => tx.txid)).size;
+    if (walked < expected) {
+      throw new Error(`Vault history is incomplete (${walked} of ${expected} transactions). Refresh to try again.`);
+    }
+    return utxosFromTxs(address, txs);
   }
   throw new Error(`Failed to fetch UTXOs: ${reason || res.statusText}`);
+}
+
+async function getConfirmedTxCount(address: string): Promise<number> {
+  const res = await fetchPage(`${BTC_ESPLORA_API}/address/${address}`);
+  const count = (await res.json())?.chain_stats?.tx_count;
+  if (!Number.isInteger(count)) throw new Error("Failed to fetch the vault transaction count");
+  return count;
+}
+
+const PAGE_TRIES = 3;
+
+/** GET with retries: a long history is many calls, and one failure would restart it. */
+async function fetchPage(url: string): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    let failure: Error;
+    try {
+      const res = await fetchWithTimeout(url);
+      if (res.ok) return res;
+      failure = new Error(`Failed to fetch txs: ${res.status} ${res.statusText}`);
+      if (res.status !== 429 && res.status < 500) attempt = PAGE_TRIES;
+    } catch (err) {
+      failure = err as Error;
+    }
+    if (attempt >= PAGE_TRIES) throw failure;
+    await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+  }
 }
 
 /** Outputs paid to the address that no transaction in its full history spends. */
@@ -98,8 +133,7 @@ export function utxosFromTxs(address: string, txs: EsploraTx[]): Utxo[] {
  * Fetch the recent transaction history for an address from the Esplora API.
  */
 export async function getAddressTxs(address: string): Promise<EsploraTx[]> {
-  const res = await fetchWithTimeout(`${BTC_ESPLORA_API}/address/${address}/txs`);
-  if (!res.ok) throw new Error(`Failed to fetch txs: ${res.statusText}`);
+  const res = await fetchPage(`${BTC_ESPLORA_API}/address/${address}/txs`);
   return res.json();
 }
 
@@ -127,10 +161,9 @@ async function walkAddressTxs(address: string): Promise<EsploraTx[]> {
     const lastSeen = page[page.length - 1].txid;
     if (seen.has(lastSeen)) break;
     seen.add(lastSeen);
-    const res = await fetchWithTimeout(
+    const res = await fetchPage(
       `${BTC_ESPLORA_API}/address/${address}/txs/chain/${lastSeen}`,
     );
-    if (!res.ok) throw new Error(`Failed to fetch txs: ${res.statusText}`);
     page = await res.json();
     txs.push(...page);
   }
@@ -207,9 +240,9 @@ export const MAX_SWEEP_INPUTS = 200;
 export const MAX_FEE_SHARE = 0.2;
 
 /**
- * Pick what one sweep spends: largest first, leaving out every output whose own
- * fee is over MAX_FEE_SHARE of its value. Holding each output to the same share as
- * the whole sweep means dust sent to the vault can never push the sweep over it.
+ * Pick what one sweep spends: largest first, only outputs worth more than the fee
+ * to spend them, and as many as fit under MAX_FEE_SHARE. Dust sent to the vault can
+ * then never push the sweep over the limit or lower what the user receives.
  */
 export function selectSweepUtxos(
   utxos: Utxo[],
@@ -217,13 +250,21 @@ export function selectSweepUtxos(
 ): { selected: Utxo[]; uneconomic: number; remaining: number } {
   const inputVsize = estimateExitTxVsize(2, false) - estimateExitTxVsize(1, false);
   const worth = utxos
-    .filter((u) => u.value * MAX_FEE_SHARE >= inputVsize * feeRate)
+    .filter((u) => u.value > inputVsize * feeRate)
     .sort((a, b) => b.value - a.value);
-  const selected = worth.slice(0, MAX_SWEEP_INPUTS);
+  const batch = worth.slice(0, MAX_SWEEP_INPUTS);
+  let total = 0;
+  let count = 0;
+  batch.forEach((u, i) => {
+    total += u.value;
+    if (estimateExitTxVsize(i + 1, false) * feeRate <= total * MAX_FEE_SHARE) count = i + 1;
+  });
+  // A batch cut short by the fee limit means every smaller output is too costly too.
+  const remaining = count === batch.length ? worth.length - count : 0;
   return {
-    selected,
-    uneconomic: utxos.length - worth.length,
-    remaining: worth.length - selected.length,
+    selected: batch.slice(0, count),
+    uneconomic: utxos.length - count - remaining,
+    remaining,
   };
 }
 

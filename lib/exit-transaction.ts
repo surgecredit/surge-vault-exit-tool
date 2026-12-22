@@ -22,6 +22,7 @@ export type ExitTransactionResult = {
   amountSent: number;
   uneconomic: number;
   remaining: number;
+  spent: string[]; // txid:vout
 };
 
 export type ExitTransactionBuildResult = {
@@ -31,7 +32,7 @@ export type ExitTransactionBuildResult = {
   // Kept from the build so the broadcast check does not trust wallet-returned data.
   inputs: { txid: string; vout: number; value: number }[];
   outputScriptHex: string;
-  // Eligible outputs left out: too small for the current fee rate, or over the per-sweep limit.
+  // Eligible outputs left out: too costly at the current fee rate, or over the per-sweep limit.
   uneconomic: number;
   remaining: number;
 };
@@ -56,7 +57,7 @@ export async function buildExitTransaction(
   const { selected: utxos, uneconomic, remaining } = selectSweepUtxos(eligibleUtxos, feeRate);
   if (utxos.length === 0) {
     throw new Error(
-      `At ${feeRate} sat/vB the fee is more than ${MAX_FEE_SHARE * 100}% of every eligible output. Wait for lower fees.`,
+      `At ${feeRate} sat/vB the fee is more than ${MAX_FEE_SHARE * 100}% of what can be recovered. Wait for lower fees.`,
     );
   }
 
@@ -208,5 +209,6 @@ export async function finalizeAndBroadcastExitPsbt(
     amountSent,
     uneconomic: built.uneconomic,
     remaining: built.remaining,
+    spent: signedInputs,
   };
 }
