@@ -5,6 +5,8 @@ import {
   Utxo,
   pushTx,
   estimateExitTxVsize,
+  selectSweepUtxos,
+  MAX_FEE_SHARE,
   getFeeRates,
   getTipHeight,
 } from "./bitcoin";
@@ -13,14 +15,14 @@ import { VaultInfo } from "./vault";
 
 bitcoin.initEccLib(ecc);
 
-// Refuse to build a sweep that spends more than this share of the vault on fees.
-const MAX_FEE_SHARE = 0.2;
-
 export type ExitTransactionResult = {
   txid: string;
   txHex: string;
   fee: number;
   amountSent: number;
+  uneconomic: number;
+  remaining: number;
+  spent: string[]; // txid:vout
 };
 
 export type ExitTransactionBuildResult = {
@@ -30,6 +32,9 @@ export type ExitTransactionBuildResult = {
   // Kept from the build so the broadcast check does not trust wallet-returned data.
   inputs: { txid: string; vout: number; value: number }[];
   outputScriptHex: string;
+  // Eligible outputs left out: too costly at the current fee rate, or over the per-sweep limit.
+  uneconomic: number;
+  remaining: number;
 };
 
 /**
@@ -39,12 +44,21 @@ export type ExitTransactionBuildResult = {
  */
 export async function buildExitTransaction(
   vault: VaultInfo,
-  utxos: Utxo[],
+  eligibleUtxos: Utxo[],
   destinationAddress: string,
   userXOnly: Buffer,
 ): Promise<ExitTransactionBuildResult> {
-  if (utxos.length === 0) {
+  if (eligibleUtxos.length === 0) {
     throw new Error("No UTXOs available in the vault");
+  }
+
+  const feeRates = await getFeeRates(); // validated: 1..MAX_FEE_RATE_SAT_VB
+  const feeRate = Math.ceil(feeRates.halfHourFee);
+  const { selected: utxos, uneconomic, remaining } = selectSweepUtxos(eligibleUtxos, feeRate);
+  if (utxos.length === 0) {
+    throw new Error(
+      `At ${feeRate} sat/vB the fee is more than ${MAX_FEE_SHARE * 100}% of what can be recovered. Wait for lower fees.`,
+    );
   }
 
   // --- Step 1: Rebuild the exit script and get its control block ---
@@ -90,7 +104,7 @@ export async function buildExitTransaction(
     network: NETWORK,
   });
 
-  // Use all UTXOs (sweep the vault)
+  // Sweep the selected outputs
   let totalInput = 0;
   for (const utxo of utxos) {
     psbt.addInput({
@@ -110,8 +124,6 @@ export async function buildExitTransaction(
 
   // --- Step 3: Estimate fee ---
 
-  const feeRates = await getFeeRates(); // validated: 1..MAX_FEE_RATE_SAT_VB
-  const feeRate = Math.ceil(feeRates.halfHourFee);
   const vsize = estimateExitTxVsize(utxos.length, false); // no change, sweeping all
   const rateFee = vsize * feeRate;
   const fee = Math.max(rateFee, 250); // minimum 250 sats
@@ -144,6 +156,8 @@ export async function buildExitTransaction(
     amountSent: amountToSend,
     inputs: utxos.map((u) => ({ txid: u.txid, vout: u.vout, value: u.value })),
     outputScriptHex: bitcoin.address.toOutputScript(destinationAddress, NETWORK).toString("hex"),
+    uneconomic,
+    remaining,
   };
 }
 
@@ -193,5 +207,8 @@ export async function finalizeAndBroadcastExitPsbt(
     txHex: rawTxHex,
     fee,
     amountSent,
+    uneconomic: built.uneconomic,
+    remaining: built.remaining,
+    spent: signedInputs,
   };
 }

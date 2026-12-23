@@ -66,13 +66,13 @@ Spent UTXOs are listed with the leaf used, e.g. "Spent via Exit", with a link to
 
 Requirements:
 
-- Node.js 18+
+- Node.js 20.9 or later (Next.js 16)
 - npm
 
 Install and start:
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 

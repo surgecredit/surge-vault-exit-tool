@@ -30,6 +30,10 @@ function hexToBytes(hex: string) {
   );
 }
 
+// How long an output swept here stays hidden. Long enough for every server to see the
+// sweep; after that the API decides, in case the sweep was dropped.
+const SWEPT_HIDE_MS = 60 * 60 * 1000;
+
 type Props = {
   wallet: WalletInfo;
   vault: VaultInfo;
@@ -60,10 +64,23 @@ export default function VaultDashboard({
     null,
   );
   const initialLoadReportedRef = useRef(false);
+  const refreshingRef = useRef(false);
+  // Outputs already swept here. A refresh can still list them, and building from
+  // them again would repeat the same transaction.
+  const sweptRef = useRef(new Map<string, number>());
 
   const timelockBlocks = vault.timelockBlocks;
 
+  const withoutSwept = (list: Utxo[]) =>
+    list.filter((u) => {
+      const sweptAt = sweptRef.current.get(`${u.txid}:${u.vout}`);
+      return sweptAt === undefined || Date.now() - sweptAt > SWEPT_HIDE_MS;
+    });
+
   const refresh = useCallback(async () => {
+    // A long history can take longer than the 30s poll; do not stack walks.
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -76,7 +93,7 @@ export default function VaultDashboard({
           getTipHeight(),
         ]);
       if (historyResult.status === "fulfilled") setHistory(historyResult.value);
-      if (utxosResult.status === "fulfilled") setUtxos(utxosResult.value);
+      if (utxosResult.status === "fulfilled") setUtxos(withoutSwept(utxosResult.value));
       if (heightResult.status === "fulfilled") setTipHeight(heightResult.value);
       for (const r of [utxosResult, heightResult, historyResult]) {
         if (r.status === "rejected") throw r.reason;
@@ -88,6 +105,7 @@ export default function VaultDashboard({
         initialLoadReportedRef.current = true;
         onInitialLoadComplete?.();
       }
+      refreshingRef.current = false;
       setLoading(false);
     }
   }, [onInitialLoadComplete, vault]);
@@ -117,6 +135,7 @@ export default function VaultDashboard({
   const eligibleUtxosForExit = utxos.filter(
     (u) =>
       u.status.confirmed &&
+      u.status.block_height !== undefined &&
       tipHeight - u.status.block_height >= timelockBlocks,
   );
   const eligibleBalance = eligibleUtxosForExit.reduce(
@@ -158,7 +177,7 @@ export default function VaultDashboard({
           psbt: bitcoin.Psbt.fromHex(buildResult.psbtHex).toBase64(),
           signInputs: {
             [xverseSigningAddress]: Array.from(
-              { length: eligibleUtxosForExit.length },
+              { length: buildResult.inputs.length },
               (_, index) => index,
             ),
           },
@@ -198,7 +217,7 @@ export default function VaultDashboard({
           hexToBytes(buildResult.psbtHex),
           {
           inputsToSign: Array.from(
-            { length: eligibleUtxosForExit.length },
+            { length: buildResult.inputs.length },
             (_, index) => ({
               address: signingAddress,
               signingIndexes: [index],
@@ -218,7 +237,7 @@ export default function VaultDashboard({
 
         signedPsbtHex = await unisat.signPsbt(buildResult.psbtHex, {
           toSignInputs: Array.from(
-            { length: eligibleUtxosForExit.length },
+            { length: buildResult.inputs.length },
             (_, index) => ({
               index,
               publicKey: wallet.publicKey.toString("hex"),
@@ -231,6 +250,8 @@ export default function VaultDashboard({
 
       const result = await finalizeAndBroadcastExitPsbt(signedPsbtHex, buildResult);
 
+      result.spent.forEach((outpoint) => sweptRef.current.set(outpoint, Date.now()));
+      setUtxos(withoutSwept);
       setExitResult(result);
     } catch (err: any) {
       setExitError(err.message || "Transaction failed");
@@ -523,6 +544,16 @@ export default function VaultDashboard({
                     The Taproot Vault exit transaction has been signed with only your key and
                     broadcast to the network. Non-custodial, on-chain, verifiable.
                   </p>
+                  {exitResult.remaining > 0 && (
+                    <p className="mt-2 text-green-400 text-sm">
+                      {exitResult.remaining} more UTXOs did not fit in this transaction. Run the recovery again to sweep those worth the fee.
+                    </p>
+                  )}
+                  {exitResult.uneconomic > 0 && (
+                    <p className="mt-2 text-green-400 text-sm">
+                      {exitResult.uneconomic} UTXOs were left out: too costly to spend at the current fee rate.
+                    </p>
+                  )}
                 </div>
 
                   <div className="bg-gray-800 rounded-lg p-3 sm:p-4 space-y-3">
